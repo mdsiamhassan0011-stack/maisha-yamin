@@ -928,6 +928,27 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private var pendingCall: Pair<String, String>? = null
     private var waitingSong = false
+    private var choices: List<Pair<String, String>> = emptyList()
+
+    private fun askChoice(list: List<Pair<String, String>>) {
+        choices = list.take(5)
+        val numbers = listOf("এক", "দুই", "তিন", "চার", "পাঁচ")
+        val lines = choices.mapIndexed { i, c ->
+            "${numbers[i]}: ${c.first}, শেষে ${c.second.filter { it.isDigit() }.takeLast(4)}"
+        }
+        say("কোনটায় কল করব? " + lines.joinToString("। ") + "। নম্বর বলুন, অথবা বাতিল বলুন।")
+    }
+
+    private fun choiceIndex(words: List<String>): Int {
+        val options = listOf(
+            listOf("এক", "১", "1", "one", "প্রথম", "প্রথমটা", "पहला", "एक"),
+            listOf("দুই", "২", "2", "two", "to", "দ্বিতীয়", "দ্বিতীয়টা", "दो", "दूसरा"),
+            listOf("তিন", "৩", "3", "three", "তৃতীয়", "তৃতীয়টা", "तीन"),
+            listOf("চার", "৪", "4", "four", "चार"),
+            listOf("পাঁচ", "৫", "5", "five", "पांच")
+        )
+        return options.indexOfFirst { o -> words.any { it in o || it.removeSuffix("টা") in o } }
+    }
 
     private val callRegex = Regex(
         "^(.+?)\\s*(?:কে|को)?\\s+(?:একটা\\s+|একটু\\s+)?(?:কল|ফোন|कॉल|फोन)\\s*" +
@@ -955,14 +976,47 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 return true
             }
         }
+        if (choices.isNotEmpty()) {
+            val list = choices
+            val i = choiceIndex(words)
+            if (i in list.indices) {
+                choices = emptyList()
+                placeCall(list[i].first, list[i].second)
+                return true
+            }
+            choices = emptyList()
+            if (words.any { it in listOf("বাতিল", "না", "cancel", "नहीं") }) {
+                say("ঠিক আছে, কল করছি না।")
+                return true
+            }
+        }
         if (waitingSong) {
             waitingSong = false
             playSong(raw)
             return true
         }
 
-        callRegex.find(t)?.let {
-            startCallByName(it.groupValues[1].trim().removeSuffix("কে").trim())
+        // "লাস্টে ৫০৯ নাম্বার" অংশটা আলাদা করা
+        val digitWords = listOf("শূন্য", "এক", "দুই", "তিন", "চার", "পাঁচ", "ছয়", "সাত", "আট", "নয়")
+        var spoken = normalizeDigits(t)
+        digitWords.forEachIndexed { i, w ->
+            spoken = spoken.replace(Regex("(?<=^|\\s)$w(?=\\s|$)"), i.toString())
+        }
+        val tail = Regex(
+            "(?:লাস্টে|লাস্ট|লাষ্টে|শেষে|শেষের|last)\\s*(?:এ\\s+)?([0-9][0-9 ]*)" +
+                "(?:\\s*(?:নাম্বার|নম্বর|number))?(?:\\s*(?:আছে|ওয়ালা))?"
+        ).find(spoken)
+        val suffix = tail?.groupValues?.get(1)?.filter { it.isDigit() } ?: ""
+        val command = if (tail == null) t
+            else spoken.removeRange(tail.range).replace(Regex("\\s+"), " ").trim()
+
+        callRegex.find(command)?.let {
+            val who = it.groupValues[1].trim().removeSuffix("কে").trim()
+            if (who in listOf("তুমি", "আপনি", "আমাকে", "একটা", "একটু")) {
+                say("কাকে কল করব? যেমন বলুন, জয় কে কল করো।")
+            } else {
+                startCallByName(who, suffix)
+            }
             return true
         }
 
@@ -1030,7 +1084,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         return out.toString().replace(Regex("(.)\\1+"), "$1")
     }
 
-    private fun startCallByName(name: String) {
+    private fun startCallByName(name: String, suffix: String) {
         val need = arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE)
         if (need.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
             requestPermissions(need, 3)
@@ -1057,29 +1111,20 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         fun unique(l: List<Pair<String, String>>) =
             l.distinctBy { it.first + it.second.filter { c -> c.isDigit() }.takeLast(10) }
 
-        val exact = unique(all.filter { it.first.trim().equals(name, ignoreCase = true) })
-        if (exact.size == 1) {
-            placeCall(exact[0].first, exact[0].second)
-            return
-        }
         val key = soundKey(name)
-        val found = if (exact.isNotEmpty()) exact else unique(all.filter {
-            key.isNotEmpty() && (soundKey(it.first) == key ||
-                it.first.split(" ").any { w -> soundKey(w) == key })
-        })
-        when {
-            found.isEmpty() -> say("$name নামে কাউকে কন্টাক্টে পেলাম না।")
-            found.size == 1 -> {
-                pendingCall = found[0]
-                say("${found[0].first}-কে কল করব? হ্যাঁ বা না বলুন।")
-            }
-            found.map { it.first }.distinct().size == 1 ->
-                say("${found[0].first}-এর একাধিক নম্বর আছে। কন্টাক্ট থেকে কল করুন।")
-            else -> say(
-                "কয়েকজন পেয়েছি: " + found.map { it.first }.distinct().take(3).joinToString(", ") +
-                    "। পুরো নাম দিয়ে আবার বলুন।"
-            )
+        if (suffix.isNotEmpty()) {
+            all.retainAll { normalizeDigits(it.second).filter { c -> c.isDigit() }.endsWith(suffix) }
         }
+        val match = all.firstOrNull { it.first.trim().equals(name, ignoreCase = true) }
+            ?: all.firstOrNull {
+                key.isNotEmpty() && (soundKey(it.first) == key ||
+                    it.first.split(" ").any { w -> soundKey(w) == key })
+            }
+        if (match == null) say(
+            if (suffix.isEmpty()) "$name নামে কাউকে কন্টাক্টে পেলাম না।"
+            else "$name নামে শেষে $suffix আছে এমন নম্বর পেলাম না।"
+        )
+        else placeCall(match.first, match.second)
     }
 
     private fun placeCall(name: String, number: String) {
