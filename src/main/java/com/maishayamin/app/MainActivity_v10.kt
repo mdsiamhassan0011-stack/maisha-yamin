@@ -5,6 +5,10 @@ import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.SearchManager
+import android.content.ActivityNotFoundException
+import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -920,6 +924,177 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         return null
     }
 
+    // ---------- কল ও গান ----------
+
+    private var pendingCall: Pair<String, String>? = null
+    private var waitingSong = false
+
+    private val callRegex = Regex(
+        "^(.+?)\\s*(?:কে|को)?\\s+(?:একটা\\s+|একটু\\s+)?(?:কল|ফোন|कॉल|फोन)\\s*" +
+            "(?:করো|কর|করুন|করেন|দাও|দে|দেন|লাগাও|करो|कर|लगाओ)(?:\\s+(?:তো|না))?$"
+    )
+
+    private fun say(msg: String) {
+        appendLog("${displayName()}: $msg")
+        busy = false
+        speak(msg)
+    }
+
+    private fun handleAction(raw: String): Boolean {
+        val t = raw.lowercase(Locale.ROOT).replace(Regex("[।.!?,]"), " ").trim()
+        val words = t.split(Regex("\\s+"))
+
+        pendingCall?.let { (name, number) ->
+            pendingCall = null
+            if (words.any { it in listOf("হ্যাঁ", "হা", "হুম", "জি", "yes", "हाँ", "हां") }) {
+                placeCall(name, number)
+                return true
+            }
+            if (words.any { it in listOf("না", "no", "नहीं") }) {
+                say("ঠিক আছে, কল করছি না।")
+                return true
+            }
+        }
+        if (waitingSong) {
+            waitingSong = false
+            playSong(raw)
+            return true
+        }
+
+        callRegex.find(t)?.let {
+            startCallByName(it.groupValues[1].trim().removeSuffix("কে").trim())
+            return true
+        }
+
+        val wantsSong = hasAny(t, listOf("গান", "song", "गाना")) &&
+            hasAny(t, listOf("প্লে", "চালা", "বাজা", "শোনা", "play", "चला", "बजा", "सुना"))
+        if (wantsSong) {
+            val filler = setOf(
+                "একটি", "একটা", "গান", "গানটি", "গানটা", "প্লে", "করো", "কর", "করুন", "দাও", "চালাও",
+                "বাজাও", "শোনাও", "আমাকে", "তো", "play", "a", "song", "एक", "गाना", "चलाओ", "बजाओ", "सुनाओ"
+            )
+            val name = words.filter { it !in filler }.joinToString(" ")
+            if (name.isBlank()) {
+                waitingSong = true
+                say("কোন গান শুনবেন? নাম বলুন।")
+            } else {
+                playSong(name)
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun playSong(name: String) {
+        val search = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+            .putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+            .putExtra(SearchManager.QUERY, name)
+            .setPackage("com.google.android.apps.youtube.music")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val fallback = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(name))
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            try {
+                startActivity(search)
+            } catch (e: ActivityNotFoundException) {
+                startActivity(fallback)
+            }
+            busy = false
+            // গানের আওয়াজ মাইকে না ঢোকে, তাই শোনা বন্ধ
+            stopConversation("$name চালাচ্ছি। আবার কথা বলতে ভলিউম দুবার চাপুন।")
+        } catch (e: Exception) {
+            say("গানটা চালাতে পারলাম না।")
+        }
+    }
+
+    // বাংলা ও ইংরেজি নামকে উচ্চারণের ব্যঞ্জনবর্ণ দিয়ে মেলানো (জয় = Joy)
+    private fun soundKey(name: String): String {
+        val bn = mapOf(
+            "কখ" to "k", "গঘ" to "g", "ঙংঞণন" to "n", "চছ" to "c", "জঝয" to "j", "টঠতথৎ" to "t",
+            "ডঢদধ" to "d", "পফ" to "p", "বভ" to "b", "ম" to "m", "রড়ঢ়" to "r", "ল" to "l",
+            "শষস" to "s", "হ" to "h", "য়" to "y"
+        )
+        var x = java.text.Normalizer.normalize(name.lowercase(Locale.ROOT), java.text.Normalizer.Form.NFD)
+        x = x.replace("\u09af\u09bc", "y").replace("\u09a1\u09bc", "r").replace("\u09a2\u09bc", "r")
+        x = x.replace("ch", "c").replace("sh", "s").replace("ph", "p").replace("f", "p")
+            .replace("z", "j").replace("q", "k").replace("v", "b")
+            .replace(Regex("([bdgjkt])h"), "$1")
+        val out = StringBuilder()
+        for (ch in x) {
+            val m = bn.entries.firstOrNull { it.key.contains(ch) }?.value
+            if (m != null) out.append(m)
+            else if (ch in 'a'..'z' && ch !in "aeiouw") out.append(ch)
+        }
+        return out.toString().replace(Regex("(.)\\1+"), "$1")
+    }
+
+    private fun startCallByName(name: String) {
+        val need = arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE)
+        if (need.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
+            requestPermissions(need, 3)
+            busy = false
+            stopConversation("কন্টাক্ট ও ফোনের অনুমতি দিন, তারপর আবার বলুন।")
+            return
+        }
+        val all = ArrayList<Pair<String, String>>()
+        val phone = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+        contentResolver.query(
+            phone,
+            arrayOf(
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER
+            ),
+            null, null, null
+        )?.use { cur ->
+            while (cur.moveToNext()) {
+                val n = cur.getString(0) ?: continue
+                val num = cur.getString(1) ?: continue
+                all.add(n to num)
+            }
+        }
+        fun unique(l: List<Pair<String, String>>) =
+            l.distinctBy { it.first + it.second.filter { c -> c.isDigit() }.takeLast(10) }
+
+        val exact = unique(all.filter { it.first.trim().equals(name, ignoreCase = true) })
+        if (exact.size == 1) {
+            placeCall(exact[0].first, exact[0].second)
+            return
+        }
+        val key = soundKey(name)
+        val found = if (exact.isNotEmpty()) exact else unique(all.filter {
+            key.isNotEmpty() && (soundKey(it.first) == key ||
+                it.first.split(" ").any { w -> soundKey(w) == key })
+        })
+        when {
+            found.isEmpty() -> say("$name নামে কাউকে কন্টাক্টে পেলাম না।")
+            found.size == 1 -> {
+                pendingCall = found[0]
+                say("${found[0].first}-কে কল করব? হ্যাঁ বা না বলুন।")
+            }
+            found.map { it.first }.distinct().size == 1 ->
+                say("${found[0].first}-এর একাধিক নম্বর আছে। কন্টাক্ট থেকে কল করুন।")
+            else -> say(
+                "কয়েকজন পেয়েছি: " + found.map { it.first }.distinct().take(3).joinToString(", ") +
+                    "। পুরো নাম দিয়ে আবার বলুন।"
+            )
+        }
+    }
+
+    private fun placeCall(name: String, number: String) {
+        try {
+            startActivity(
+                Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            busy = false
+            stopConversation("$name-কে কল করছি।")
+        } catch (e: Exception) {
+            say("কল করতে পারলাম না।")
+        }
+    }
+
     // ---------- এআই-কে জিজ্ঞেস করা ----------
 
     private fun systemPrompt(): String {
@@ -934,7 +1109,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             "and no emojis. When the user says something right or wrong, tell them kindly " +
             "and explain why. The app itself handles torch on/off, battery level and opening apps " +
             "without you. If the user asks to open an app and you are the one answering, " +
-            "say you could not find that app. Calls and messages are not supported yet, so " +
+            "say you could not find that app. The app also handles calling contacts and playing songs itself. Messages are not supported yet, so " +
             "if asked, say honestly that this feature is coming soon. " +
             "Never pretend you did something you did not do."
     }
@@ -956,6 +1131,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             speak(bye)
             return
         }
+
+        if (handleAction(userText)) return
 
         val local = handleLocalCommand(userText)
         if (local != null) {
