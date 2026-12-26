@@ -28,6 +28,8 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -69,7 +71,6 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     // টানা কথোপকথন চালু আছে কি না
     private var conversation = false
-    private var silentCount = 0
 
     // প্রাকৃতিক গলা (ক্লাউড) সংক্রান্ত
     private var speakId = 0
@@ -125,6 +126,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     private fun handleLaunchIntent(i: Intent?) {
+        if (i != null && i.getBooleanExtra("stop_call", false)) {
+            i.removeExtra("stop_call")
+            if (conversation) stopConversation(idleText)
+            return
+        }
         if (i != null && i.getBooleanExtra("vol_toggle", false)) {
             i.removeExtra("vol_toggle")
             handler.postDelayed({
@@ -143,13 +149,42 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         handleLaunchIntent(intent)
     }
 
-    override fun onStop() {
-        super.onStop()
-        if (conversation) stopConversation(idleText)
+    // অ্যাপ থেকে বের হলেও কথা চলবে; Back চাপলে বন্ধ না হয়ে পেছনে যাবে
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (conversation) moveTaskToBack(true) else super.onBackPressed()
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var errorCount = 0
+
+    private fun beginCall() {
+        try {
+            val i = Intent(this, CallService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "maisha:call")
+                .apply { acquire(2 * 60 * 60 * 1000L) }
+        } catch (e: Exception) {
+            setStatus("পেছনে চালু রাখা যাচ্ছে না।")
+        }
+    }
+
+    private fun endCall() {
+        stopService(Intent(this, CallService::class.java))
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+    }
+
+    private fun listenAgain(delayMs: Long) {
+        handler.postDelayed({
+            if (conversation && !busy) startListening()
+        }, delayMs)
     }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        endCall()
         stopAudio()
         tts?.stop()
         tts?.shutdown()
@@ -626,13 +661,20 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             return
         }
         conversation = true
-        silentCount = 0
+        errorCount = 0
+        beginCall()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         startListening()
     }
 
     private fun stopConversation(msg: String) {
         conversation = false
+        endCall()
         handler.removeCallbacksAndMessages(null)
         recognizer?.cancel()
         speakId++
@@ -655,14 +697,14 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun isStopCommand(t: String): Boolean =
-        hasAny(
-            t,
-            listOf(
-                "থামো", "থামুন", "কথা বন্ধ", "বাই", "bye", "stop", "চুপ",
-                "रुको", "चुप", "बात बंद", "अलविदा"
-            )
-        )
+    private fun isStopCommand(t: String): Boolean {
+        val words = t.split(Regex("[\\s,.!?।]+")).filter { it.isNotEmpty() }
+        val padded = " " + words.joinToString(" ") + " "
+        return listOf(
+            "থামো", "থামুন", "কথা বন্ধ করো", "বাই", "bye", "stop", "চুপ করো",
+            "रुको", "चुप करो", "बात बंद करो", "अलविदा"
+        ).any { padded.contains(" $it ") }
+    }
 
     // ---------- কথা শোনা ----------
 
@@ -679,31 +721,25 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
         override fun onError(error: Int) {
             busy = false
+            if (!conversation) return
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                stopConversation("মাইক্রোফোনের অনুমতি দিন।")
+                return
+            }
             if (error == SpeechRecognizer.ERROR_NO_MATCH ||
                 error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
             ) {
-                if (conversation) {
-                    silentCount++
-                    if (silentCount < 3) {
-                        setStatus("শুনছি... বলুন")
-                        handler.postDelayed({
-                            if (conversation && !busy) startListening()
-                        }, 400)
-                    } else {
-                        stopConversation("অনেকক্ষণ কিছু শুনিনি, বন্ধ করলাম। আবার দুবার ট্যাপ করুন।")
-                    }
-                } else {
-                    setStatus("কিছু শুনতে পাইনি। আবার দুবার ট্যাপ করুন।")
-                }
+                errorCount = 0
+                listenAgain(400)
                 return
             }
-            val msg = when (error) {
-                SpeechRecognizer.ERROR_NETWORK,
-                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ইন্টারনেটে সমস্যা। নেট চেক করুন।"
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "মাইক্রোফোনের অনুমতি দিন।"
-                else -> "শোনার সময় সমস্যা হয়েছে (কোড $error)।"
+            errorCount++
+            if (errorCount > 20) {
+                stopConversation("শোনা যাচ্ছে না (কোড $error)। আবার চালু করুন।")
+            } else {
+                setStatus("আবার সংযোগ করছি...")
+                listenAgain(2000)
             }
-            stopConversation(msg)
         }
 
         override fun onResults(results: Bundle?) {
@@ -712,20 +748,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 ?.firstOrNull()
             if (text.isNullOrBlank()) {
                 busy = false
-                if (conversation) {
-                    silentCount++
-                    if (silentCount < 3) {
-                        handler.postDelayed({
-                            if (conversation && !busy) startListening()
-                        }, 400)
-                    } else {
-                        stopConversation("অনেকক্ষণ কিছু শুনিনি, বন্ধ করলাম। আবার দুবার ট্যাপ করুন।")
-                    }
-                } else {
-                    setStatus("কিছু শুনতে পাইনি। আবার দুবার ট্যাপ করুন।")
-                }
+                listenAgain(400)
             } else {
-                silentCount = 0
+                errorCount = 0
                 ask(text)
             }
         }
@@ -881,7 +906,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
 
         // ব্যাটারি
-        if (hasAny(t, listOf("ব্যাটারি", "চার্জ", "battery", "बैटरी", "चार्ज"))) {
+        if (hasAny(t, listOf("ব্যাটারি", "battery", "बैटरी")) ||
+            (hasAny(t, listOf("চার্জ", "चार्ज")) && hasAny(t, listOf("কত", "कितना")))
+        ) {
             return batteryReply()
         }
 
@@ -922,6 +949,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             val bye = if (lang() == "hi") "ठीक है, फिर बात करते हैं।" else "ঠিক আছে, পরে কথা হবে।"
             appendLog("$name: $bye")
             conversation = false
+            endCall()
             busy = false
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             orb.mode = OrbView.Mode.IDLE
@@ -945,6 +973,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         busy = true
         setStatus("ভাবছি...")
         orb.mode = OrbView.Mode.THINKING
+        val inCall = conversation
         Thread {
             try {
                 val t0 = SystemClock.elapsedRealtime()
@@ -952,6 +981,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 val secs = (SystemClock.elapsedRealtime() - t0) / 100 / 10.0
                 lastInfo = "$lastModelUsed · ${secs}s"
                 runOnUiThread {
+                    if (inCall && !conversation) return@runOnUiThread
                     history.add("user" to userText)
                     history.add("model" to reply)
                     appendLog("$name: $reply")
@@ -961,12 +991,16 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             } catch (e: IOException) {
                 runOnUiThread {
                     busy = false
-                    stopConversation("ইন্টারনেট সংযোগ চেক করুন।")
+                    setStatus("ইন্টারনেট সংযোগ চেক করুন।")
+                    orb.mode = OrbView.Mode.IDLE
+                    listenAgain(3000)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     busy = false
-                    stopConversation(e.message ?: "কিছু একটা সমস্যা হয়েছে।")
+                    setStatus(e.message ?: "কিছু একটা সমস্যা হয়েছে।")
+                    orb.mode = OrbView.Mode.IDLE
+                    listenAgain(3000)
                 }
             }
         }.start()
@@ -1299,7 +1333,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private fun callGemini(userText: String, key: String, modelName: String, noThink: Boolean): String {
         val contents = JSONArray()
-        for ((role, text) in history.takeLast(8)) {
+        for ((role, text) in history.takeLast(30)) {
             contents.put(
                 JSONObject()
                     .put("role", role)
