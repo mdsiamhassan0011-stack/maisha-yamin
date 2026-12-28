@@ -1026,6 +1026,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             return true
         }
 
+        if (wantsNews(t)) {
+            readNews(raw)
+            return true
+        }
+
         val wantsSong = hasAny(t, listOf("গান", "song", "गाना")) &&
             hasAny(t, listOf("প্লে", "চালা", "বাজা", "শোনা", "play", "चला", "बजा", "सुना"))
         if (wantsSong) {
@@ -1043,6 +1048,79 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             return true
         }
         return false
+    }
+
+    private fun wantsNews(t: String): Boolean {
+        if (hasAny(t, listOf("তোমার", "আপনার", "तुम्हार", "आपक"))) return false
+        val news = hasAny(t, listOf("খবর", "সংবাদ", "নিউজ", "news", "खबर", "समाचार"))
+        val place = hasAny(t, listOf("দেশ", "বিশ্ব", "দুনিয়া", "देश", "दुनिया"))
+        val ask = hasAny(t, listOf("আজ", "শোনাও", "শোনান", "বলো", "আজকে", "आज", "सुनाओ", "बताओ", "today"))
+        val state = hasAny(t, listOf("অবস্থা", "পরিস্থিতি", "हाल", "हालात", "स्थिति"))
+        return (news && (place || ask)) || (place && state)
+    }
+
+    private fun headlines(url: String, count: Int): List<String> {
+        val con = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        con.connectTimeout = 8000
+        con.readTimeout = 8000
+        val out = ArrayList<String>()
+        try {
+            con.inputStream.use { input ->
+                val x = android.util.Xml.newPullParser()
+                x.setInput(input, null)
+                var inItem = false
+                while (out.size < count && x.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                    if (x.eventType != org.xmlpull.v1.XmlPullParser.START_TAG) continue
+                    if (x.name == "item") inItem = true
+                    else if (inItem && x.name == "title") {
+                        out.add(x.nextText().trim())
+                        inItem = false
+                    }
+                }
+            }
+        } finally {
+            con.disconnect()
+        }
+        return out
+    }
+
+    private fun readNews(userText: String) {
+        val hindi = userText.any { it in '\u0900'..'\u097F' && it != '।' }
+        val region = if (hindi) "hl=hi&gl=IN&ceid=IN:hi" else "hl=bn&gl=BD&ceid=BD:bn"
+        val base = "https://news.google.com/rss"
+        val crypto = Uri.encode(if (hindi) "क्रिप्टो when:3d" else "ক্রিপ্টো when:3d")
+        val inCall = conversation
+        busy = true
+        setStatus("আজকের খবর আনছি...")
+        orb.mode = OrbView.Mode.THINKING
+        Thread {
+            val all = ArrayList<String>()
+            listOf(
+                "$base?$region" to 3,
+                "$base/headlines/section/topic/WORLD?$region" to 3,
+                "$base/search?q=$crypto&$region" to 1
+            ).forEach { (url, count) ->
+                try {
+                    headlines(url, count).forEach { if (it !in all) all.add(it) }
+                } catch (e: Exception) {
+                    // একটা উৎস না এলে বাকিগুলো পড়া হবে
+                }
+            }
+            runOnUiThread {
+                busy = false
+                if (inCall && !conversation) return@runOnUiThread
+                if (all.isEmpty()) {
+                    say("খবর আনতে পারলাম না। ইন্টারনেট চেক করুন।")
+                    return@runOnUiThread
+                }
+                val body = all.mapIndexed { i, h -> "${i + 1}. $h" }.joinToString("।\n")
+                val msg = "আজকের গুরুত্বপূর্ণ খবর।\n$body"
+                history.add("user" to userText)
+                history.add("model" to msg)
+                appendLog("${displayName()}: $msg")
+                speakLocal(msg)
+            }
+        }.start()
     }
 
     private fun playSong(name: String) {
