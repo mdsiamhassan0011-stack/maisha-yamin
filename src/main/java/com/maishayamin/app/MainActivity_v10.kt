@@ -955,6 +955,12 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             "(?:করো|কর|করুন|করেন|দাও|দে|দেন|লাগাও|करो|कर|लगाओ)(?:\\s+(?:তো|না))?$"
     )
 
+    // "কল জয়", "কল করো মেহেদী কে", "call joy"
+    private val callFirstRegex = Regex(
+        "^(?:(?:কল|call|कॉल)(?:\\s+(?:করো|কর|করুন|দাও|দে|to|करो))?|" +
+            "(?:ফোন|फोन)\\s+(?:করো|কর|করুন|দাও|দে|करो))\\s+(\\S+(?:\\s+\\S+){0,2})$"
+    )
+
     private fun say(msg: String) {
         appendLog("${displayName()}: $msg")
         busy = false
@@ -1010,9 +1016,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         val command = if (tail == null) t
             else spoken.removeRange(tail.range).replace(Regex("\\s+"), " ").trim()
 
-        callRegex.find(command)?.let {
+        (callRegex.find(command) ?: callFirstRegex.find(command))?.let {
             val who = it.groupValues[1].trim().removeSuffix("কে").trim()
-            if (who in listOf("তুমি", "আপনি", "আমাকে", "একটা", "একটু")) {
+            if (who in listOf("তুমি", "আপনি", "আমাকে", "একটা", "একটু", "করো", "কর", "করুন", "দাও", "দে")) {
                 say("কাকে কল করব? যেমন বলুন, জয় কে কল করো।")
             } else {
                 startCallByName(who, suffix)
